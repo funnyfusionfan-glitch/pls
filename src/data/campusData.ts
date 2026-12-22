@@ -93,7 +93,19 @@ export const MEMBERS: Member[] = [
 export const getMember = (id: string): Member => MEMBERS.find((member) => member.id === id) ?? ME_BASE;
 
 export function cloneWorkspaces(): Workspace[] {
-  return JSON.parse(JSON.stringify(INITIAL_WORKSPACES)) as Workspace[];
+  const cloned = JSON.parse(JSON.stringify(INITIAL_WORKSPACES)) as Workspace[];
+  const membersByWorkspace: Record<string, Record<string, Member>> = {};
+  for (const member of MEMBERS) {
+    // Each member belongs to all workspaces in the demo (simplified)
+    for (const ws of cloned) {
+      if (!membersByWorkspace[ws.id]) membersByWorkspace[ws.id] = {};
+      membersByWorkspace[ws.id][member.id] = member;
+    }
+  }
+  return cloned.map((ws) => ({
+    ...ws,
+    members: membersByWorkspace[ws.id] ?? {},
+  }));
 }
 
 export const INITIAL_WORKSPACES: Workspace[] = [

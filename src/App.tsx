@@ -11,9 +11,10 @@ import { ServerRail } from './components/ServerRail';
 import { Toast } from './components/Toast';
 import { VoiceBar } from './components/VoiceBar';
 import { VoiceView } from './components/VoiceView';
-import { INITIAL_WORKSPACES, ME_BASE, cloneWorkspaces, getMember } from './data/campusData';
+import { INITIAL_WORKSPACES, ME_BASE, cloneWorkspaces } from './data/campusData';
+import { campusApi, mapMessageRow, mapMemberRow, mapWorkspaceRow } from './lib/api';
+import type { Attachment, Channel, Member, Message, Role, SearchResult, Workspace } from './types';
 import { updateReactions } from './utils';
-import type { Attachment, Member, Message, Role, SearchResult, Workspace } from './types';
 
 const AUTO_REPLIES: Record<string, { authorId: string; content: string }> = {
   'math-101': {
@@ -62,9 +63,24 @@ export default function App() {
   const [helpOpen, setHelpOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [resetKey, setResetKey] = useState(0);
+  const [apiReady, setApiReady] = useState<boolean | null>(null); // null = checking, true = API available, false = mock
 
   const replyTimers = useRef<number[]>([]);
   const toastTimer = useRef<number | null>(null);
+
+  // Detect if the Cloudflare Workers API is reachable
+  useEffect(() => {
+    let cancelled = false;
+    fetch(`${import.meta.env.DEV ? 'http://localhost:8787' : ''}/api/health`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(3000),
+    })
+      .then(() => { if (!cancelled) setApiReady(true); })
+      .catch(() => { if (!cancelled) setApiReady(false); });
+    return () => { cancelled = true; };
+  }, []);
+
+  const useApi = apiReady === true;
 
   const workspace = useMemo(
     () => workspaces.find((item) => item.id === activeWorkspaceId) ?? workspaces[0],
@@ -97,11 +113,11 @@ export default function App() {
   }, [voiceChannel]);
 
   const displayMembers = useMemo(
-    () => workspace.memberIds.map((id) => (id === 'me' ? me : getMember(id))),
+    () => workspace.memberIds.map((id) => (id === 'me' ? me : getMemberFromWorkspace(workspace, id))),
     [workspace, me],
   );
 
-  const onlineCount = workspace.memberIds.filter((id) => getMember(id).status === 'online').length;
+  const onlineCount = workspace.memberIds.filter((id) => getMemberFromWorkspace(workspace, id).status === 'online').length;
 
   const unreadByWorkspace = useMemo(
     () =>
@@ -130,6 +146,25 @@ export default function App() {
 
   const activeTyping =
     typing && typing.channelId === activeChannel?.id && typing.authorId !== 'me' ? typing : null;
+
+  // Load data from API on mount if available
+  useEffect(() => {
+    if (!useApi) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const wsList = await campusApi.listWorkspaces();
+        const mapped = wsList.map(mapWorkspaceRow);
+        if (!cancelled) setWorkspaces(mapped);
+        if (!cancelled && mapped.length > 0) {
+          if (!cancelled) setActiveWorkspaceId(mapped[0].id);
+        }
+      } catch {
+        if (!cancelled) setApiReady(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [useApi]);
 
   useEffect(() => {
     if (role !== 'student') return;
@@ -165,7 +200,7 @@ export default function App() {
     toastTimer.current = window.setTimeout(() => setToast(null), 2600);
   }, []);
 
-  const addMessage = useCallback(
+  const addMessageLocally = useCallback(
     (channelId: string, message: Message) => {
       setWorkspaces((current) =>
         current.map((item) =>
@@ -193,37 +228,66 @@ export default function App() {
     const timer = window.setTimeout(() => {
       replyTimers.current = replyTimers.current.filter((value) => value !== timer);
       setTyping((current) => (current?.channelId === channelId ? null : current));
-      addMessage(
-        channelId,
-        {
-          id: `reply-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-          authorId: reply.authorId,
-          content: reply.content,
-          time: new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
-          ts: Date.now(),
-        },
-      );
+      const replyMessage: Message = {
+        id: `reply-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        authorId: reply.authorId,
+        content: reply.content,
+        time: new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
+        ts: Date.now(),
+      };
+      if (useApi) {
+        // Persist the reply to D1 via API (server generates the real ID)
+        campusApi.createMessage(channelId, { authorId: reply.authorId, content: reply.content }).then((created) => {
+          addMessageLocally(channelId, mapMessageRow(created));
+        }).catch(() => {
+          addMessageLocally(channelId, replyMessage);
+        });
+      } else {
+        addMessageLocally(channelId, replyMessage);
+      }
     }, 1800);
     replyTimers.current.push(timer);
   };
 
-  const sendMessage = (text: string, attachment?: Attachment) => {
-    if (!activeChannel || activeChannel.type !== 'text') return;
-    addMessage(activeChannel.id, {
-      id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      authorId: 'me',
-      content: text,
-      time: new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
-      ts: Date.now(),
-      attachments: attachment ? [attachment] : undefined,
-    });
-    setSearch('');
-    setHighlightId(null);
-    scheduleReply(activeChannel.id, text);
-  };
+  const sendMessage = useCallback(
+    async (text: string, attachment?: Attachment) => {
+      if (!activeChannel || activeChannel.type !== 'text') return;
+      const localMessage: Message = {
+        id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        authorId: 'me',
+        content: text,
+        time: new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
+        ts: Date.now(),
+        attachments: attachment ? [attachment] : undefined,
+      };
+
+      // Optimistic local update
+      addMessageLocally(activeChannel.id, localMessage);
+      setSearch('');
+      setHighlightId(null);
+
+      if (useApi) {
+        try {
+          const created = await campusApi.createMessage(activeChannel.id, {
+            authorId: 'me',
+            content: text,
+            attachments: attachment ? [attachment] : undefined,
+          });
+          // Replace optimistic message with server version
+          addMessageLocally(activeChannel.id, mapMessageRow(created));
+        } catch {
+          // Keep the optimistic message; API failure is non-fatal
+        }
+      }
+
+      scheduleReply(activeChannel.id, text);
+    },
+    [activeChannel, useApi, addMessageLocally, scheduleReply],
+  );
 
   const toggleReaction = useCallback(
-    (channelId: string, messageId: string, emoji: string) => {
+    async (channelId: string, messageId: string, emoji: string) => {
+      // Optimistic update
       setWorkspaces((current) =>
         current.map((item) =>
           item.id !== workspace.id
@@ -245,8 +309,38 @@ export default function App() {
               },
         ),
       );
+
+      if (useApi) {
+        const memberId = 'me';
+        try {
+          await campusApi.toggleReaction(messageId, { emoji, memberId });
+        } catch {
+          // Rollback optimistic update on failure
+          setWorkspaces((current) =>
+            current.map((item) =>
+              item.id !== workspace.id
+                ? item
+                : {
+                    ...item,
+                    channels: item.channels.map((channel) =>
+                      channel.id !== channelId
+                        ? channel
+                        : {
+                            ...channel,
+                            messages: (channel.messages ?? []).map((message) =>
+                              message.id === messageId
+                                ? { ...message, reactions: updateReactions(message.reactions ?? [], emoji) }
+                                : message,
+                            ),
+                          },
+                    ),
+                },
+            ),
+          );
+        }
+      }
     },
-    [workspace.id],
+    [workspace.id, useApi],
   );
 
   const copyMessage = useCallback(
@@ -261,12 +355,25 @@ export default function App() {
     [showToast],
   );
 
-  const selectWorkspace = (id: string) => {
+  const selectWorkspace = async (id: string) => {
     if (id === activeWorkspaceId) {
       setSidebarOpen(false);
       return;
     }
-    const next = workspaces.find((item) => item.id === id) ?? workspace;
+    let next: Workspace | undefined;
+    if (useApi) {
+      try {
+        next = mapWorkspaceRow(await campusApi.getWorkspace(id));
+      } catch {
+        next = workspaces.find((item) => item.id === id);
+      }
+    } else {
+      next = workspaces.find((item) => item.id === id);
+    }
+    if (!next) return;
+    setWorkspaces((current) =>
+      current.map((item) => (item.id === id ? next : item)),
+    );
     setActiveWorkspaceId(id);
     setActiveChannelId(
       next.channels.find((channel) => role === 'teacher' || !channel.staffOnly)?.id ?? next.channels[0].id,
@@ -306,15 +413,29 @@ export default function App() {
     showToast(next === 'teacher' ? 'Teacher view on — office hours is now visible.' : 'Student view restored.');
   };
 
-  const joinVoice = (channelId: string) => {
+  const joinVoice = async (channelId: string) => {
     const channel = workspace.channels.find((item) => item.id === channelId);
     setVoiceChannelId(channelId);
     setActiveChannelId(channelId);
     setSidebarOpen(false);
+    if (useApi && channel) {
+      try {
+        await campusApi.joinVoice(channelId, 'me');
+      } catch {
+        // Non-fatal
+      }
+    }
     if (channel) showToast(`Connected to ${channel.name}`);
   };
 
-  const leaveVoice = () => {
+  const leaveVoice = async () => {
+    if (useApi && voiceChannel) {
+      try {
+        await campusApi.leaveVoice(voiceChannel.id, 'me');
+      } catch {
+        // Non-fatal
+      }
+    }
     setVoiceChannelId(null);
     showToast('Left the voice channel.');
   };
@@ -348,7 +469,7 @@ export default function App() {
     showToast('Demo data restored to the starting point.');
   }, [showToast]);
 
-  const profileMember = profileId ? (profileId === 'me' ? me : getMember(profileId)) : null;
+  const profileMember = profileId ? (profileId === 'me' ? me : getMemberFromWorkspace(workspace, profileId)) : null;
   const isVoiceConnected = activeChannel.type === 'voice' && voiceChannel?.id === activeChannel.id;
 
   return (
@@ -483,6 +604,17 @@ export default function App() {
       {helpOpen && <HelpModal onClose={() => setHelpOpen(false)} onReset={resetDemo} />}
 
       {toast && <Toast message={toast} />}
+
+      {apiReady === false && (
+        <div className="fixed bottom-4 left-4 z-50 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-[11px] text-amber-800 shadow-md">
+          Using local demo data. To connect Cloudflare D1, run: <br />
+          <code className="font-mono text-[10px]">wrangler login && wrangler d1 create campus-connect</code>
+        </div>
+      )}
     </div>
   );
+}
+
+function getMemberFromWorkspace(workspace: Workspace, id: string): Member {
+  return workspace.members?.[id] ?? ME_BASE;
 }

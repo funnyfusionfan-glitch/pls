@@ -58,6 +58,7 @@ export type Workspace = {
   emoji: string;
   hue: number;
   memberIds: string[];
+  members?: Record<string, Member>;
   channels: Channel[];
 };
 

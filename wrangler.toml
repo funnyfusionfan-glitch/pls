@@ -1,0 +1,15 @@
+name = "campus-connect"
+main = "src/api/index.ts"
+compatibility_date = "2026-12-22"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "campus-connect"
+database_id = ""
+
+[pages]
+build_output = "dist"
+include_functions = true
+
+[observability]
+enabled = true
