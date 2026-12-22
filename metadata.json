@@ -1,6 +1,6 @@
 {
-  "name": "The ICS Proposal",
-  "description": "A research-backed academic proposal to help convince Dad to support switching from New Mission Academy to International Community School (ICS).",
+  "name": "Campus Connect",
+  "description": "A Discord-like student and teacher hub with channels, reactions, search, voice rooms, and a student/teacher role demo.",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": []
 }
